@@ -5,10 +5,13 @@
 #include <condition_variable>
 using namespace std;
 
+atomic<int> completedJobs(0);
+ mutex printMutex;
 // ===============================================================
 // JOB BASE CLASS
 // ===============================================================
 // Base class representing a generic job (task)
+
 class Job
 {
 private:
@@ -17,11 +20,21 @@ private:
     string task;
 
 public:
+    chrono::steady_clock::time_point createdTime;
     Job(int id, int priority, string task)
-        : id(id), priority(priority), task(task) {}
+        : id(id), priority(priority), task(task)
+    {
+        createdTime = chrono::steady_clock::now();
+    }
 
     virtual void execute()
     {
+        auto startExec = chrono::steady_clock::now();
+
+        auto latency = chrono::duration_cast<chrono::milliseconds>(
+                        startExec - createdTime)
+                        .count();
+
         if (!task.empty())
         {
             cout << "#" << id << " (" << task << ") Job is in process...." << endl;
@@ -30,6 +43,8 @@ public:
         {
             return;
         }
+
+        cout << "Latency: " << latency << " ms" << endl;
     }
 
     // Getter for priority (needed by the comparator)
@@ -38,6 +53,13 @@ public:
     virtual ~Job() = default;
 };
 
+class StopJob : public Job
+{
+public:
+    StopJob() : Job(-1, -1, "") {}
+
+    void execute() override {}
+};
 // ===============================================================
 // SORT JOB CLASS
 // ===============================================================
@@ -155,9 +177,7 @@ public:
         file.close();
 
         cout << "Word Frequencies in " << filename << ":\n";
-        for (auto &p : freq)
-            cout << p.first << " -> " << p.second << endl;
-
+        
         cout << "Total unique words: " << freq.size() << endl;
     }
 };
@@ -299,18 +319,28 @@ class JobQueue
 private:
     MyMutex queueLock; // Protect the job queue
     MySemaphore full;  // Number of jobs available
-    queue<Job *> jobQueue;
+    priority_queue<Job *, vector<Job *>, JobComparator> jobQueue; 
     atomic<bool> stop; // Stop signal for workers
-
+    int highThreshold = 10;
+    int lowThreshold = 3;
 public:
     JobQueue() : full(0), stop(false) {}
 
     void push(Job *job)
     {
         queueLock.lock();
+
+        while (jobQueue.size() > highThreshold)
+        {
+            queueLock.unlock();
+            this_thread::sleep_for(chrono::milliseconds(100));
+            queueLock.lock();
+        }
+
         jobQueue.push(job);
         queueLock.unlock();
-        full.up(); // signal: one job added
+
+        full.up();
     }
 
     // Consumer (pull)
@@ -325,20 +355,20 @@ public:
             return nullptr; // shutdown signal
         }
 
-        Job *job = jobQueue.front();
+        Job *job = jobQueue.top();
         jobQueue.pop();
         queueLock.unlock();
 
         return job;
     }
 
-    void shutdown()
+    void shutdown(int workerCount)
     {
         stop = true;
-        // release all threads that might be blocked on full.down()
-        while (fullAvailableThreads() > 0)
+
+        for (int i = 0; i < workerCount; i++)
         {
-            full.up();
+            push(new StopJob());
         }
     }
 
@@ -406,7 +436,8 @@ public:
         Job *job = new Sort(id, priority, "Sort", {5, 3, 2, 4, 1, 2, 0, 1, 8, 9});
         queue.push(job);
         jobCreated++;
-        cout << "New Sort Job #" << id << " with priority " << priority << " created." << endl;
+        {lock_guard<mutex> lock(printMutex);      
+        cout << "New Sort Job #" << id << " with priority " << priority << " created." << endl;}
     }
 
     // Create and push Factorial job
@@ -417,7 +448,8 @@ public:
         Job *job = new Factorial(id, priority, "Factorial", 10);
         queue.push(job);
         jobCreated++;
-        cout << "New Factorial Job #" << id << " with priority " << priority << " created." << endl;
+        {lock_guard<mutex> lock(printMutex);      
+        cout << "New Factorial Job #" << id << " with priority " << priority << " created." << endl;}
     }
     void createShortestPathJob()
     {
@@ -427,7 +459,8 @@ public:
             {0, 1}, {0, 2}, {1, 3}, {2, 3}, {3, 4}, {4, 5}};
         Job *job = new ShortestPath(id, priority, "ShortestPath", 6, edges, 0);
         queue.push(job);
-        cout << "A new Shortest Path Job #" << id << " created." << endl;
+        {lock_guard<mutex> lock(printMutex);      
+        cout << "A new Shortest Path Job #" << id << " created." << endl;}
     }
 
     void createPrimeRangeJob()
@@ -437,15 +470,29 @@ public:
         int l = 1, r = 500;
         Job *job = new PrimeRange(id, priority, "PrimeRange", l, r);
         queue.push(job);
-        cout << "A new Prime Range Job #" << id << " created." << endl;
+        {lock_guard<mutex> lock(printMutex);      
+        cout << "A new Prime Range Job #" << id << " created." << endl;}
     }
     void createFileWordCounterJob(string filename)
     {
         int priority = assignPriority("FileWordCounter");
         id++;
-        Job *job = new FileWordCounter(id, priority, "FileWordCounter", filename);
+
+        Job *job = new FileWordCounter(
+            id,
+            priority,
+            "FileWordCounter",
+            filename);
+
         queue.push(job);
-        cout << "New File Word Counter Job #" << id << " created for file: " << filename << endl;
+
+        {
+            lock_guard<mutex> lock(printMutex);
+
+            cout << "New File Word Counter Job #"
+                << id
+                << " created.\n";
+        }
     }
 };
 
@@ -462,19 +509,52 @@ private:
 public:
     Consumer(int id, JobQueue &q) : id(id), queue(q) {}
 
-    // Overloaded () operator allows object to be used as a thread function
     void operator()()
     {
         while (true)
         {
             Job *job = queue.pull();
-            if (job == nullptr)
-                break; // stop signal received
-            cout << "Worker #" << id << " fetched a job." << endl;
+
+            
+            if (dynamic_cast<StopJob *>(job))
+            {
+                delete job;
+                break;
+            }
+
+            {
+                lock_guard<mutex> lock(printMutex);
+                cout << "Worker #" << id << " fetched a job." << endl;
+            }
+
+            auto jobStart = chrono::steady_clock::now();
+
             job->execute();
-            delete job; // clean up after completion
+
+            auto jobEnd = chrono::steady_clock::now();
+
+            auto jobTime =
+                chrono::duration_cast<chrono::milliseconds>(
+                    jobEnd - jobStart)
+                    .count();
+
+            {
+                lock_guard<mutex> lock(printMutex);
+                cout << "Worker #" << id
+                     << " completed job in "
+                     << jobTime
+                     << " ms\n";
+            }
+
+            delete job;
+
+            completedJobs++;
         }
-        cout << "Worker #" << id << " shutting down." << endl;
+
+        {
+            lock_guard<mutex> lock(printMutex);
+            cout << "Worker #" << id << " shutting down.\n";
+        }
     }
 };
 
@@ -485,23 +565,82 @@ public:
 class WorkerPool
 {
 private:
-    int numWorkers;
     vector<thread> workers;
     JobQueue &queue;
 
+    atomic<int> activeWorkers;
+    atomic<bool> running;
+
+    int minThreads = 30;
+    int maxThreads = 70;
+
+    thread scalerThread;
+
 public:
-    WorkerPool(int n, JobQueue &q) : numWorkers(n), queue(q) {}
+
+    WorkerPool(int n, JobQueue &q)
+        : queue(q), activeWorkers(n), running(true) {}
+
+    void addWorker()
+    {
+        int newID = activeWorkers.fetch_add(1) + 1;
+
+        workers.emplace_back(
+            Consumer(newID, queue));
+    }
+
+    void removeWorker()
+    {
+        if (activeWorkers > minThreads)
+        {
+            queue.push(new StopJob());
+            activeWorkers.fetch_sub(1);
+        }
+    }
 
     void start()
     {
-        for (int i = 0; i < numWorkers; i++)
+        int initialWorkers = activeWorkers.load();
+
+        for (int i = 0; i < initialWorkers; i++)
         {
-            workers.emplace_back(Consumer(i + 1, queue));
+            workers.emplace_back(
+                Consumer(i + 1, queue));
         }
+
+        scalerThread = thread([this]()
+        {
+            while(running)
+            {
+                int size = queue.size();
+
+                if(size > 8 && activeWorkers < maxThreads)
+                {
+                    addWorker();
+                    cout<<"Scaling UP workers"<<endl;
+                }
+
+                else if(size < 3 && activeWorkers > minThreads)
+                {
+                    removeWorker();
+                    cout<<"Scaling DOWN workers"<<endl;
+                }
+
+                this_thread::sleep_for(
+                    chrono::milliseconds(500));
+            }
+        });
     }
 
     void join()
     {
+        running = false;
+
+        if (scalerThread.joinable())
+            scalerThread.join();
+
+        queue.shutdown(activeWorkers);
+
         for (auto &t : workers)
         {
             if (t.joinable())
@@ -519,21 +658,64 @@ int main()
 
     Producer producer1(1, 0, queue);
 
-    // Create jobs
-    producer1.createSortJob();
-    producer1.createFactorialJob();
-    producer1.createShortestPathJob();
-    producer1.createPrimeRangeJob();
-    producer1.createFileWordCounterJob("computer_science_long_text.txt");
+    WorkerPool pool(50, queue);
 
-    WorkerPool pool(3, queue);
+    auto startTime =
+        chrono::steady_clock::now();
+
     pool.start();
-    // Let jobs run for a while
 
-    // Stop worker threads gracefully
-    queue.shutdown();
+    // Create jobs (5 × 5 = 25 jobs total)
+    for (int i = 0; i < 2000; i++)
+    {
+        producer1.createSortJob();
+        producer1.createFactorialJob();
+        producer1.createPrimeRangeJob();
+        producer1.createFileWordCounterJob(
+            "computer_science_long_text.txt");
+        producer1.createShortestPathJob();
+    }
+
+    while (!queue.isEmpty())
+    {
+        this_thread::sleep_for(
+            chrono::milliseconds(100));
+    }
+
+
     pool.join();
 
-    cout << "All jobs processed. Shutting down system." << endl;
+    auto endTime =
+        chrono::steady_clock::now();
+
+    auto totalTime =
+        chrono::duration_cast<
+            chrono::milliseconds>(
+            endTime - startTime)
+            .count();
+
+    cout << "\n=============================\n";
+
+    cout << "Total Jobs Completed: "
+         << completedJobs << endl;
+
+    cout << "Total Execution Time: "
+         << totalTime
+         << " ms\n";
+
+    if (completedJobs > 0)
+    {
+        cout << "Average Time Per Job: "
+             << totalTime / completedJobs
+             << " ms\n";
+    }
+
+    cout << "Throughput: "
+         << (completedJobs * 1000.0) /
+                max(1LL, totalTime)
+         << " jobs/sec\n";
+
+    cout << "All jobs processed successfully.\n";
+
     return 0;
 }
